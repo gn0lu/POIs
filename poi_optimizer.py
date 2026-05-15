@@ -19,6 +19,7 @@ a deterministic latitude/longitude grid fallback.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -110,6 +111,12 @@ COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "poi name",
         "poi",
         "name",
+        "names",
+        "all name",
+        "all names",
+        "all_names",
+        "name en",
+        "name de",
         "place name",
         "venue name",
         "business name",
@@ -129,6 +136,11 @@ COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "ort",
         "stadt",
         "gemeinde",
+        "l3 asci name",
+        "l3_asci_name",
+        "l3 name",
+        "admin area 3",
+        "administrative area level 3",
         "amphoe",
         "khet",
     ),
@@ -142,6 +154,9 @@ COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "landkreis",
         "kreis",
         "bezirk",
+        "l2 asci name",
+        "l2_asci_name",
+        "l2 name",
         "tambon",
         "khwaeng",
     ),
@@ -152,6 +167,11 @@ COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "admin area 1",
         "administrative area level 1",
         "bundesland",
+        "region name",
+        "region_name",
+        "l1 asci name",
+        "l1_asci_name",
+        "l1 name",
         "changwat",
     ),
     "category": (
@@ -160,6 +180,10 @@ COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "poi type",
         "place type",
         "business type",
+        "type name",
+        "type_name",
+        "type code",
+        "type_code",
         "classification",
         "segment",
         "vertical",
@@ -170,6 +194,10 @@ COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "address",
         "full address",
         "formatted address",
+        "all address",
+        "all_address",
+        "address en",
+        "address de",
         "street address",
         "addr",
         "street",
@@ -324,6 +352,38 @@ def clean_series_as_string(series: pd.Series) -> pd.Series:
     return cleaned
 
 
+def extract_preferred_json_text(value: Any, preferred_keys: Sequence[str]) -> Any:
+    """Extract a human-readable value from JSON-like POI name/address cells."""
+
+    if value is None or pd.isna(value):
+        return pd.NA
+    if isinstance(value, dict):
+        data = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return pd.NA
+        if not (text.startswith("{") and text.endswith("}")):
+            return value
+        try:
+            data = json.loads(text)
+        except Exception:
+            return value
+
+    if not isinstance(data, dict):
+        return value
+
+    for key in preferred_keys:
+        candidate = data.get(key)
+        if candidate is not None and str(candidate).strip():
+            return candidate
+
+    for candidate in data.values():
+        if candidate is not None and str(candidate).strip():
+            return candidate
+    return pd.NA
+
+
 def ensure_unique_columns(columns: Iterable[Any]) -> List[str]:
     """Flatten and uniquify spreadsheet headers without losing original meaning."""
 
@@ -437,8 +497,26 @@ def score_column_name(column: str, key: str) -> int:
 
     # Special handling prevents a generic "name" match from stealing "city name"
     # or "category name" when a more specific key is a better home.
-    if key == "poi_name" and normalized in {"city name", "town name", "category name", "type name"}:
-        score -= 80
+    if key == "poi_name":
+        admin_name_patterns = {
+            "city name",
+            "town name",
+            "category name",
+            "type name",
+            "region name",
+            "state name",
+            "district name",
+            "county name",
+            "l0 asci name",
+            "l1 asci name",
+            "l2 asci name",
+            "l3 asci name",
+        }
+        admin_tokens = {"region", "state", "city", "town", "district", "county", "geoname", "asci", "ascii", "l0", "l1", "l2", "l3"}
+        if normalized in admin_name_patterns or ("name" in normalized.split() and admin_tokens.intersection(normalized.split())):
+            score -= 90
+        if normalized in {"all names", "all name", "poi name", "place name", "venue name", "business name", "store name"}:
+            score = max(score, 140)
 
     # Latitude/longitude are often abbreviated. Make those aliases very strong
     # only when they appear as a separate token, not inside unrelated words.
@@ -446,6 +524,21 @@ def score_column_name(column: str, key: str) -> int:
         score = max(score, 130)
     if key == "longitude" and re.search(r"\b(lon|lng|long|longitude|geolng)\b", normalized):
         score = max(score, 130)
+
+    # Geo hierarchy exports often use l1/l2/l3 ASCII names rather than human
+    # headers. Prefer those explicit hierarchy fields over generic "region_name"
+    # or "geoname" fields when present.
+    if key == "city" and normalized in {"l3 asci name", "l3 ascii name", "l3 name"}:
+        score = max(score, 170)
+    if key == "district" and normalized in {"l2 asci name", "l2 ascii name", "l2 name"}:
+        score = max(score, 170)
+    if key == "region" and normalized in {"l1 asci name", "l1 ascii name", "l1 name"}:
+        score = max(score, 170)
+    if key == "category":
+        if normalized in {"type name", "category name", "poi type", "business type"}:
+            score = max(score, 150)
+        if "code" in normalized.split() and "name" not in normalized.split():
+            score = min(score, 95)
 
     return max(score, 0)
 
@@ -755,7 +848,22 @@ def build_working_dataframe(
     for key in ["poi_name", "city", "district", "region", "category", "address"]:
         source_col = detected_columns.get(key)
         if source_col and source_col in df.columns:
-            df[f"{key}_clean"] = clean_series_as_string(df[source_col])
+            source_series = df[source_col]
+            if key == "poi_name":
+                source_series = source_series.map(
+                    lambda value: extract_preferred_json_text(
+                        value,
+                        ("name_en", "name_de", "name", "name_local", "name_und"),
+                    )
+                )
+            elif key == "address":
+                source_series = source_series.map(
+                    lambda value: extract_preferred_json_text(
+                        value,
+                        ("address_en", "address_de", "address", "formatted_address", "full_address"),
+                    )
+                )
+            df[f"{key}_clean"] = clean_series_as_string(source_series)
         else:
             df[f"{key}_clean"] = pd.Series(pd.NA, index=df.index, dtype="string")
 

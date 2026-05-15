@@ -3,7 +3,8 @@ numpy>=1.24
 openpyxl>=3.1
 xlrd>=2.0
 streamlit>=1.32
+pydeck>=0.8
 
 # Optional. The script automatically falls back to deterministic grid clustering
 # when scikit-learn is not installed.
-scikit-learn>=1.3
+# scikit-learn>=1.3

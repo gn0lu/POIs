@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import math
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +46,15 @@ REQUIRED_DOWNLOADS = [
 ]
 
 
+TIER_COLORS = {
+    "A": [22, 163, 74, 185],
+    "B": [59, 130, 246, 185],
+    "C": [245, 158, 11, 185],
+    "D": [249, 115, 22, 185],
+    "E": [220, 38, 38, 190],
+}
+
+
 def configure_page() -> None:
     """Set page-level Streamlit configuration and light visual styling."""
 
@@ -66,6 +76,15 @@ def configure_page() -> None:
         div[data-testid="stMetric"] label {
             color: #475569;
             font-weight: 600;
+        }
+        div[data-testid="stMetricValue"] {
+            color: #0F172A !important;
+        }
+        div[data-testid="stMetricDelta"] {
+            color: #166534 !important;
+        }
+        div[data-testid="stMetric"] div {
+            color: #0F172A;
         }
         .small-muted {
             color: #64748B;
@@ -382,6 +401,350 @@ def route_tier_summary(ctx: AnalysisContext) -> pd.DataFrame:
     return summary[["route_tier", "tier_name", "route_count", "poi_count", "collector_days_base"]]
 
 
+def map_zoom_for_bounds(df: pd.DataFrame) -> float:
+    """Choose a reasonable map zoom from coordinate spread."""
+
+    if df.empty:
+        return 5.0
+    lat_span = float(df["latitude"].max() - df["latitude"].min())
+    lon_span = float(df["longitude"].max() - df["longitude"].min())
+    span = max(lat_span, lon_span)
+    if span < 0.08:
+        return 12.0
+    if span < 0.25:
+        return 10.0
+    if span < 0.75:
+        return 8.5
+    if span < 2.5:
+        return 7.0
+    if span < 6.0:
+        return 6.0
+    return 5.0
+
+
+def poi_map_dataframe(ctx: AnalysisContext, max_points: int) -> pd.DataFrame:
+    """Return valid-coordinate POIs for point/density maps."""
+
+    df = ctx.working_df[ctx.working_df["has_valid_coordinates"]].copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    city_counts = ctx.city_distribution[["city", "poi_count", "count_bucket"]].rename(
+        columns={"poi_count": "city_poi_count"}
+    )
+    df = df.merge(city_counts, left_on="city_group", right_on="city", how="left")
+    df["city_poi_count"] = df["city_poi_count"].fillna(0).astype(int)
+    df["planning_risk"] = df["city_poi_count"].map(
+        lambda count: "Long-tail city" if count < 20 else "Normal city"
+    )
+    df["tier_color"] = df["operational_tier"].map(lambda tier: TIER_COLORS.get(tier, TIER_COLORS["E"]))
+
+    if len(df) > max_points:
+        df = df.sample(max_points, random_state=42)
+
+    return pd.DataFrame(
+        {
+            "latitude": df["latitude_clean"].astype(float),
+            "longitude": df["longitude_clean"].astype(float),
+            "poi_name": df["poi_name_clean"].fillna("Unnamed POI").astype(str),
+            "city": df["city_group"].astype(str),
+            "district": df["district_group"].astype(str),
+            "category": df["category_group"].astype(str),
+            "route_cluster_id": df["route_cluster_id"].astype(str),
+            "tier": df["operational_tier"].astype(str),
+            "planning_risk": df["planning_risk"].astype(str),
+            "color": df["tier_color"],
+        }
+    )
+
+
+def cluster_map_dataframe(ctx: AnalysisContext) -> pd.DataFrame:
+    """Return route cluster centroids with planning fields for maps."""
+
+    if ctx.route_clusters.empty:
+        return pd.DataFrame()
+    df = ctx.route_clusters.dropna(subset=["centroid_latitude", "centroid_longitude"]).copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    df["latitude"] = df["centroid_latitude"].astype(float)
+    df["longitude"] = df["centroid_longitude"].astype(float)
+    df["tier"] = df["route_tier"].astype(str)
+    df["color"] = df["tier"].map(lambda tier: TIER_COLORS.get(tier, TIER_COLORS["E"]))
+    df["radius_m"] = df["poi_count"].map(lambda count: min(2500, max(180, math.sqrt(max(float(count), 1.0)) * 110)))
+    df["planning_flag"] = df["tier"].map(
+        lambda tier: "Dense launch route" if tier in {"A", "B"} else "Batch / local dispatch" if tier in {"C", "D"} else "Tail or data-risk route"
+    )
+    return df
+
+
+def city_planning_dataframe(ctx: AnalysisContext) -> pd.DataFrame:
+    """Create an executive city planning table from city and route outputs."""
+
+    if ctx.city_distribution.empty:
+        return pd.DataFrame()
+
+    route_by_city = pd.DataFrame()
+    if not ctx.route_clusters.empty:
+        route_by_city = (
+            ctx.route_clusters.groupby("city", dropna=False)
+            .agg(
+                route_count=("route_cluster_id", "count"),
+                collector_days_base=("collector_days_base", "sum"),
+                route_dominant_tier=("route_tier", lambda s: s.value_counts().index[0] if len(s) else "E"),
+                avg_route_density=("poi_density_per_km2", "mean"),
+            )
+            .reset_index()
+        )
+
+    planning = ctx.city_distribution.merge(route_by_city, on="city", how="left")
+    planning["route_count"] = planning["route_count"].fillna(0).astype(int)
+    planning["collector_days_base"] = planning["collector_days_base"].fillna(0.0)
+    if "dominant_route_tier" not in planning.columns:
+        planning["dominant_route_tier"] = pd.NA
+    if "route_dominant_tier" in planning.columns:
+        planning["dominant_route_tier"] = planning["dominant_route_tier"].fillna(planning["route_dominant_tier"])
+    planning["dominant_route_tier"] = planning["dominant_route_tier"].fillna(planning.get("operational_tier", "E"))
+    planning["avg_route_density"] = planning["avg_route_density"].fillna(0.0)
+
+    def recommended_wave(row: pd.Series) -> str:
+        tier = str(row.get("operational_tier", "E"))
+        count = int(row.get("poi_count", 0))
+        valid_ratio = float(row.get("valid_coordinate_ratio", 0.0))
+        if valid_ratio < 0.60:
+            return "Wave 0 - data cleanup"
+        if tier in {"A", "B"} and count >= 50:
+            return "Wave 1 - dense launch"
+        if tier in {"B", "C"} or count >= 20:
+            return "Wave 2 - secondary sweep"
+        if count >= 10:
+            return "Wave 3 - batched tail"
+        return "Wave 4 - reprice / combine"
+
+    def execution_mode(row: pd.Series) -> str:
+        tier = str(row.get("operational_tier", "E"))
+        count = int(row.get("poi_count", 0))
+        if tier == "A":
+            return "Dedicated city team"
+        if tier == "B":
+            return "City lead + routed collectors"
+        if tier == "C":
+            return "Local collector sweep"
+        if count >= 10:
+            return "Batch with nearby towns"
+        return "Hold, combine, or surcharge"
+
+    planning["recommended_wave"] = planning.apply(recommended_wave, axis=1)
+    planning["execution_mode"] = planning.apply(execution_mode, axis=1)
+    planning["planning_priority"] = (
+        planning["poi_count"].astype(float)
+        * planning["valid_coordinate_ratio"].astype(float)
+        / (1.0 + planning["missing_address_ratio"].astype(float) * 5.0)
+    )
+    planning = planning.sort_values(["recommended_wave", "planning_priority"], ascending=[True, False])
+
+    cols = [
+        "recommended_wave",
+        "city",
+        "district",
+        "poi_count",
+        "share_of_total",
+        "operational_tier",
+        "dominant_route_tier",
+        "route_count",
+        "collector_days_base",
+        "avg_route_density",
+        "valid_coordinate_ratio",
+        "execution_mode",
+    ]
+    return select_existing_columns(planning, cols)
+
+
+def show_pydeck_map(map_df: pd.DataFrame, layers: List[object], tooltip: Dict[str, str]) -> bool:
+    """Render a pydeck map when available; return False if fallback is needed."""
+
+    try:
+        import pydeck as pdk
+    except Exception:
+        return False
+
+    if map_df.empty:
+        return False
+
+    view_state = pdk.ViewState(
+        latitude=float(map_df["latitude"].mean()),
+        longitude=float(map_df["longitude"].mean()),
+        zoom=map_zoom_for_bounds(map_df),
+        pitch=25,
+    )
+    deck = pdk.Deck(
+        layers=layers,
+        initial_view_state=view_state,
+        tooltip=tooltip,
+        map_style="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+    )
+    st.pydeck_chart(deck, use_container_width=True)
+    return True
+
+
+def show_geography_planning(ctx: AnalysisContext) -> None:
+    """Render advanced-but-simple geography and planning visuals."""
+
+    st.subheader("Geography & Planning")
+    st.caption(
+        "Use these views to decide launch cities, route batching, and which long-tail areas need cleanup or repricing."
+    )
+
+    valid_count = int(ctx.working_df["has_valid_coordinates"].sum()) if len(ctx.working_df) else 0
+    if valid_count == 0:
+        st.warning("No valid coordinates were found, so geography maps cannot be generated.")
+        return
+
+    control_cols = st.columns([2, 1])
+    with control_cols[0]:
+        map_mode = st.selectbox(
+            "Map view",
+            [
+                "POI density heat map",
+                "Route cluster planning map",
+                "Long-tail risk map",
+                "Sample POI point map",
+            ],
+        )
+    with control_cols[1]:
+        max_points = st.slider("Max POIs on map", min_value=1000, max_value=10000, value=5000, step=1000)
+
+    point_df = poi_map_dataframe(ctx, max_points=max_points)
+    cluster_df = cluster_map_dataframe(ctx)
+
+    if map_mode == "POI density heat map":
+        st.caption("Higher columns indicate denser POI zones. Use this to identify walking clusters and launch cities.")
+        try:
+            import pydeck as pdk
+
+            layer = pdk.Layer(
+                "HexagonLayer",
+                data=point_df,
+                get_position="[longitude, latitude]",
+                radius=1200,
+                elevation_scale=35,
+                elevation_range=[0, 1000],
+                extruded=True,
+                pickable=True,
+                coverage=0.82,
+            )
+            rendered = show_pydeck_map(point_df, [layer], {"text": "POI density cell"})
+        except Exception:
+            rendered = False
+        if not rendered:
+            st.map(point_df[["latitude", "longitude"]], use_container_width=True)
+
+    elif map_mode == "Route cluster planning map":
+        st.caption("Each circle is a generated route cluster. Size indicates POI volume; color indicates route tier.")
+        if cluster_df.empty:
+            st.warning("Route cluster centroids are unavailable.")
+        else:
+            try:
+                import pydeck as pdk
+
+                layer = pdk.Layer(
+                    "ScatterplotLayer",
+                    data=cluster_df,
+                    get_position="[longitude, latitude]",
+                    get_fill_color="color",
+                    get_radius="radius_m",
+                    pickable=True,
+                    opacity=0.72,
+                    stroked=True,
+                    get_line_color=[15, 23, 42, 180],
+                    line_width_min_pixels=1,
+                )
+                tooltip = {
+                    "html": "<b>{route_cluster_id}</b><br>{city}<br>Tier {tier}<br>{poi_count} POIs<br>{planning_flag}",
+                    "style": {"backgroundColor": "#0F172A", "color": "white"},
+                }
+                rendered = show_pydeck_map(cluster_df, [layer], tooltip)
+            except Exception:
+                rendered = False
+            if not rendered:
+                st.map(cluster_df[["latitude", "longitude"]], use_container_width=True)
+
+    elif map_mode == "Long-tail risk map":
+        st.caption("Highlights Tier D/E and low-volume city records that should be batched, cleaned, or repriced.")
+        risk_points = point_df[(point_df["tier"].isin(["D", "E"])) | (point_df["planning_risk"] == "Long-tail city")].copy()
+        if risk_points.empty:
+            st.success("No long-tail risk points found in the sampled map data.")
+        else:
+            try:
+                import pydeck as pdk
+
+                layer = pdk.Layer(
+                    "ScatterplotLayer",
+                    data=risk_points,
+                    get_position="[longitude, latitude]",
+                    get_fill_color="color",
+                    get_radius=95,
+                    pickable=True,
+                    opacity=0.7,
+                )
+                tooltip = {
+                    "html": "<b>{poi_name}</b><br>{city}<br>{category}<br>Tier {tier}<br>{planning_risk}",
+                    "style": {"backgroundColor": "#0F172A", "color": "white"},
+                }
+                rendered = show_pydeck_map(risk_points, [layer], tooltip)
+            except Exception:
+                rendered = False
+            if not rendered:
+                st.map(risk_points[["latitude", "longitude"]], use_container_width=True)
+
+    else:
+        st.caption("Sample of individual POIs, useful for a quick sanity check of coordinate placement.")
+        try:
+            import pydeck as pdk
+
+            layer = pdk.Layer(
+                "ScatterplotLayer",
+                data=point_df,
+                get_position="[longitude, latitude]",
+                get_fill_color="color",
+                get_radius=55,
+                pickable=True,
+                opacity=0.55,
+            )
+            tooltip = {
+                "html": "<b>{poi_name}</b><br>{city}<br>{route_cluster_id}<br>Tier {tier}",
+                "style": {"backgroundColor": "#0F172A", "color": "white"},
+            }
+            rendered = show_pydeck_map(point_df, [layer], tooltip)
+        except Exception:
+            rendered = False
+        if not rendered:
+            st.map(point_df[["latitude", "longitude"]], use_container_width=True)
+
+    planning = city_planning_dataframe(ctx)
+    if planning.empty:
+        return
+
+    st.markdown("**Planning Wave Summary**")
+    wave_summary = (
+        planning.groupby("recommended_wave", as_index=False)
+        .agg(
+            cities=("city", "count"),
+            poi_count=("poi_count", "sum"),
+            collector_days_base=("collector_days_base", "sum"),
+        )
+        .sort_values("recommended_wave")
+    )
+    summary_cols = st.columns([1, 1])
+    with summary_cols[0]:
+        st.bar_chart(wave_summary.set_index("recommended_wave")[["poi_count"]], use_container_width=True)
+    with summary_cols[1]:
+        st.bar_chart(wave_summary.set_index("recommended_wave")[["collector_days_base"]], use_container_width=True)
+
+    with st.expander("City planning table", expanded=True):
+        st.dataframe(planning.head(100), use_container_width=True, height=360)
+
+
 def show_charts(ctx: AnalysisContext) -> None:
     """Render the simple requested charts with Streamlit-native components."""
 
@@ -584,6 +947,7 @@ def main() -> None:
     show_data_quality_warnings(ctx)
     show_detected_columns(ctx)
     show_dashboard_metrics(ctx)
+    show_geography_planning(ctx)
     show_charts(ctx)
     show_tables(ctx)
     show_downloads(ctx)
