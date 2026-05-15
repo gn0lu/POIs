@@ -1,0 +1,9 @@
+pandas>=2.0
+numpy>=1.24
+openpyxl>=3.1
+xlrd>=2.0
+streamlit>=1.32
+
+# Optional. The script automatically falls back to deterministic grid clustering
+# when scikit-learn is not installed.
+scikit-learn>=1.3
